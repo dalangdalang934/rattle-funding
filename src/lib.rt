@@ -1,0 +1,5 @@
+//! Signed basis points, equal-interval premium samples and 8h funding.
+#![dialect(Rust)]
+mod clamp;
+mod rates;
+pub use rates::{SCALE, Error, Report, basis, funding, premium, premium_twap};

@@ -1,0 +1,9 @@
+#![dialect(Rattle)]
+
+#[total]
+pub fn bounded(value: i128, lo: i128, hi: i128) -> i128
+    requires { lo ≤ℤ hi }
+    ensures { (lo ≤ℤ result) × (result ≤ℤ hi) }
+{
+    if value < lo { lo } else if value > hi { hi } else { value }
+}

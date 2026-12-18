@@ -1,0 +1,115 @@
+use rattle_funding::{SCALE, basis, funding, premium};
+
+const USAGE: &str = "Perpetual funding and basis | 永续资金费率与基差
+  ./funding premium INDEX IMPACT_BID IMPACT_ASK
+  ./funding rate INTEREST_BPS DAMPER_BPS FLOOR_BPS CAP_BPS SAMPLE_BPS ...
+  ./funding basis SPOT FUTURE DAYS
+
+Prices accept at most 8 decimal places. Rates and samples are signed integer bps.
+Samples run oldest to newest.
+Example: ./funding rate 1 5 -75 75 4 8 12";
+
+fn decimal(text: &str) -> Result<u64, &'static str> {
+    let invalid = "expected a nonnegative decimal with at most 8 places";
+    let (whole, fraction) = match text.split_once('.') {
+        Some((_, "")) => return Err(invalid),
+        Some(parts) => parts,
+        None => (text, ""),
+    };
+    if whole.is_empty() || fraction.len() > 8 {
+        return Err(invalid);
+    }
+    let mut value = 0u64;
+    for part in [whole, fraction] {
+        for digit in part.bytes() {
+            if !digit.is_ascii_digit() {
+                return Err(invalid);
+            }
+            value = value.checked_mul(10).ok_or("number too large")?;
+            value = value
+                .checked_add((digit - b'0') as u64)
+                .ok_or("number too large")?;
+        }
+    }
+    for _ in fraction.len()..8 {
+        value = value.checked_mul(10).ok_or("number too large")?;
+    }
+    Ok(value)
+}
+
+fn display(value: u64) -> String {
+    format!("{}.{:08}", value / SCALE, value % SCALE)
+}
+
+fn signed_bps(text: &str) -> Result<i64, &'static str> {
+    text.parse::<i64>()
+        .map_err(|_| "expected signed integer basis points")
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("premium") if args.len() == 4 => {
+            let index = decimal(&args[1])?;
+            let impact_bid = decimal(&args[2])?;
+            let impact_ask = decimal(&args[3])?;
+            let premium_bps =
+                premium(index, impact_bid, impact_ask).map_err(|error| format!("{error:?}"))?;
+            println!("index = {}", display(index));
+            println!("premium_bps = {premium_bps}");
+        }
+        Some("rate") if args.len() >= 6 => {
+            let interest_bps = signed_bps(&args[1])?;
+            let damper_bps = signed_bps(&args[2])?;
+            let floor_bps = signed_bps(&args[3])?;
+            let cap_bps = signed_bps(&args[4])?;
+            let samples = args[5..]
+                .iter()
+                .map(|sample| signed_bps(sample))
+                .collect::<Result<Vec<_>, _>>()?;
+            let report = funding(interest_bps, damper_bps, floor_bps, cap_bps, &samples)
+                .map_err(|error| format!("{error:?}"))?;
+            println!("twap_bps = {}", report.twap_bps);
+            println!("funding_8h_bps = {}", report.rate_bps);
+            println!("annualized_bps = {}", report.annualized_bps);
+        }
+        Some("basis") if args.len() == 4 => {
+            let spot = decimal(&args[1])?;
+            let future = decimal(&args[2])?;
+            let days = args[3]
+                .parse::<u64>()
+                .map_err(|_| "days must be a nonnegative whole number")?;
+            let annual_basis_bps =
+                basis(spot, future, days).map_err(|error| format!("{error:?}"))?;
+            println!("annual_basis_bps = {annual_basis_bps}");
+        }
+        _ => return Err(USAGE.to_string()),
+    }
+    Ok(())
+}
+
+pub fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        println!("{USAGE}");
+        return;
+    }
+    if let Err(error) = run(&args) {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parsers_round_trip() {
+        let ticks = decimal("123.00000001").unwrap();
+        assert_eq!(display(ticks), "123.00000001");
+        assert_eq!(signed_bps("-75").unwrap(), -75);
+        assert_eq!(signed_bps("12").unwrap(), 12);
+        assert!(decimal("0.000000001").is_err());
+        assert!(signed_bps("1.5").is_err());
+    }
+}

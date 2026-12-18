@@ -1,0 +1,128 @@
+use crate::clamp::bounded;
+
+pub const SCALE: u64 = 100_000_000;
+const BPS: u64 = 10_000;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidPrice,
+    CrossedMarket,
+    EmptyWindow,
+    InvalidBounds,
+    ZeroDays,
+    Overflow,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Report {
+    pub twap_bps: i64,
+    pub rate_bps: i64,
+    pub annualized_bps: i128,
+}
+
+// All callers use a positive denominator. Round half away from zero.
+fn rounded(n: i128, d: i128) -> i128 {
+    let rest = (n % d).abs();
+    if rest >= d - rest {
+        n / d + if n < 0 { -1 } else { 1 }
+    } else {
+        n / d
+    }
+}
+
+fn as_rate(value: i128) -> Result<i64, Error> {
+    if value < i64::MIN as i128 || value > i64::MAX as i128 {
+        return Err(Error::Overflow);
+    }
+    Ok(value as i64)
+}
+
+/// Signed dislocation of the impact book from a positive index, in bps.
+pub fn premium(index: u64, bid: u64, ask: u64) -> Result<i64, Error> {
+    if index == 0 || bid == 0 || ask == 0 {
+        return Err(Error::InvalidPrice);
+    }
+    if bid > ask {
+        return Err(Error::CrossedMarket);
+    }
+    let delta = bid.saturating_sub(index) as i128 - index.saturating_sub(ask) as i128;
+    as_rate(rounded(delta * BPS as i128, index as i128))
+}
+
+/// Equal time steps, oldest first. Later observations carry weights 2, 3, ...
+pub fn premium_twap(samples: &[i64]) -> Result<i64, Error> {
+    if samples.is_empty() {
+        return Err(Error::EmptyWindow);
+    }
+    let (mut sum, mut weights) = (0i128, 0i128);
+    for (i, &sample) in samples.iter().enumerate() {
+        let weight = i as i128 + 1;
+        let term = (sample as i128)
+            .checked_mul(weight)
+            .ok_or(Error::Overflow)?;
+        sum = sum.checked_add(term).ok_or(Error::Overflow)?;
+        weights = weights.checked_add(weight).ok_or(Error::Overflow)?;
+    }
+    as_rate(rounded(sum, weights))
+}
+
+/// All rate inputs are integer bps per eight hours. No exchange defaults.
+pub fn funding(
+    interest: i64,
+    damper: i64,
+    floor: i64,
+    cap: i64,
+    samples: &[i64],
+) -> Result<Report, Error> {
+    if damper < 0 || floor > cap {
+        return Err(Error::InvalidBounds);
+    }
+    let twap_bps = premium_twap(samples)?;
+    let p = twap_bps as i128;
+    let d = damper as i128;
+    let correction = bounded(interest as i128 - p, -d, d);
+    let rate_bps = as_rate(bounded(p + correction, floor as i128, cap as i128))?;
+    Ok(Report {
+        twap_bps,
+        rate_bps,
+        annualized_bps: rate_bps as i128 * 3 * 365,
+    })
+}
+
+/// Simple annualized futures basis (ACT/365), independent of funding.
+pub fn basis(spot: u64, future: u64, days: u64) -> Result<i128, Error> {
+    if spot == 0 || future == 0 {
+        return Err(Error::InvalidPrice);
+    }
+    if days == 0 {
+        return Err(Error::ZeroDays);
+    }
+    let denominator = (spot as i128)
+        .checked_mul(days as i128)
+        .ok_or(Error::Overflow)?;
+    Ok(rounded(
+        (future as i128 - spot as i128) * BPS as i128 * 365,
+        denominator,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn book_and_basis_signs() {
+        assert_eq!(premium(100, 101, 102).unwrap(), 100);
+        assert_eq!(premium(100, 98, 99).unwrap(), -100);
+        assert_eq!(premium(100, 99, 101).unwrap(), 0);
+        assert_eq!(basis(100, 99, 30).unwrap(), -1217);
+        assert_eq!(basis(1, 2, 0), Err(Error::ZeroDays));
+    }
+    #[test]
+    fn weights_damper_and_outer_limits() {
+        let f = funding(1, 5, -75, 75, &[4, 8, 12]).unwrap();
+        assert_eq!((f.twap_bps, f.rate_bps, f.annualized_bps), (9, 4, 4380));
+        assert_eq!(funding(1, 5, -10, 20, &[-100]).unwrap().rate_bps, -10);
+        assert_eq!(funding(1, 5, -10, 20, &[100]).unwrap().rate_bps, 20);
+        assert_eq!(premium_twap(&[]), Err(Error::EmptyWindow));
+    }
+}

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")"
+
+platform="$(uname -s)-$(uname -m)"
+case "${1:-}" in
+  --native) mode=native; shift ;;
+  --local)  mode=local; shift ;;
+  *) if [[ "$platform" == Linux-x86_64 ]]; then mode=native; else mode=local; fi ;;
+esac
+
+if [[ "$mode" == native ]]; then
+  if [[ "$platform" != Linux-x86_64 ]]; then
+    echo "Native Rattle needs x86-64 Linux + AVX2; detected $platform. No fallback." >&2
+    exit 1
+  fi
+  if ! command -v bazel >/dev/null || [[ ! -x ../anthropics-rattle/rattle/build/rattle ]]; then
+    echo "Set up Bazel and ../anthropics-rattle/rattle/build/rattle first (see README.md)." >&2
+    exit 1
+  fi
+  if [[ "${1:-}" == test ]]; then exec bazel test //:funding_test; fi
+  exec bazel run //cli:funding -- "$@"
+fi
+
+echo "Local preview: rustc, not native Rattle. No proof checking." >&2
+out=target/local
+mkdir -p "$out"
+if [[ "${1:-}" == test ]]; then
+  rustc --edition=2024 --test compat/lib.rs -o "$out/tests"
+  "$out/tests"
+  rustc --edition=2024 --crate-type=rlib --crate-name=rattle_funding compat/lib.rs -o "$out/libtest_funding.rlib"
+  rustc --edition=2024 --test cli/src/commands.rt --extern "rattle_funding=$out/libtest_funding.rlib" -o "$out/cli-tests"
+  exec "$out/cli-tests"
+fi
+for source in funding compat/lib.rs src/*.rt cli/src/*.rt; do
+  if [[ ! -x "$out/funding" || "$source" -nt "$out/funding" ]]; then
+    rustc --edition=2024 --crate-type=rlib --crate-name=rattle_funding compat/lib.rs \
+      -o "$out/librattle_funding.rlib"
+    rustc --edition=2024 cli/src/commands.rt --extern "rattle_funding=$out/librattle_funding.rlib" \
+      -o "$out/funding"
+    break
+  fi
+done
+exec "$out/funding" "$@"
